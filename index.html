@@ -17,13 +17,20 @@
                Leave off to unlock everything.
 
   SWAPPING IN REAL MASKS
-    Set `src` on a mask below to a PNG path, e.g. "masks/basic.png".
-    Draw the PNG front-on, transparent background, with:
-      - horizontal centre = centre of the nose
-      - top edge          = nose bridge
-      - left/right edges  = where the mask meets the cheeks near the ears
-      - bottom edge       = just under the chin
-    Then nudge `fit` per mask if it sits wrong (use D to see the landmarks).
+    Set `src` on a mask below to a PNG path, e.g. "masks/basic.png" (front-on photo, transparent background).
+    The mask is treated as a rigid shell worn on an average head, so it never stretches when the
+    wearer talks or smiles. Calibrate it with `fit` (all values in the PNG's own pixels):
+      - anchor   = the point that sits in front of the midpoint between the eyes
+                   (for a full-face mask: midway between the two lens centres)
+      - pxPerCm  = PNG pixels per cm of face. An average face is ~15.3 cm wide at the ears,
+                   ~17.7 cm from mid-forehead to chin, eyes ~6.3 cm apart (centre to centre).
+      - roll     = degrees the mask is rotated clockwise in the photo (undone when fitting)
+      - yaw      = degrees the mask's front is turned towards the photo's right (undone when fitting)
+    Optional per mask:
+      - hide     = polygons (PNG pixels) to cut out of the photo, e.g. straps that would wrap round the head
+      - shadow   = 0..1, strength of the drop shadow (0 for clear masks, so the skin under them isn't darkened)
+    Clear plastic just needs a PNG whose alpha is partial (see-through) where the plastic is.
+    Press D to see the tracked points and the mesh.
 -->
 <html lang="en">
 <head>
@@ -89,20 +96,33 @@ import { FaceLandmarker, FilesetResolver }
 // ================= CONFIG — edit freely =================
 const MASKS = [
   { name: "regular",     line: "Filters most of it.",       price: "$6199.99",
-    tier: 1, src: null, placeholder: "basic",     fit: { top: 0.00, bottom: 0.16, width: 1.00 } },
+    tier: 1, src: "masks/regular.png", placeholder: "basic",
+    fit: { anchor: [696, 209], pxPerCm: 66 },
+    // the ear hooks run back over the ears; the photo shows them rising over where the eyes are
+    hide: [[[0,0],[505,0],[505,410],[240,410],[240,385],[0,385]],
+           [[1392,0],[887,0],[887,410],[1152,410],[1152,385],[1392,385]]],
+    shadow: 0 },
   { name: "enhanced",      line: "Certified breathable.",     price: "$7199.99",
-    tier: 2, src: null, placeholder: "plus",      fit: { top: 0.02, bottom: 0.16, width: 1.00 } },
+    tier: 2, src: "masks/enhanced.png", placeholder: "plus",
+    fit: { anchor: [577, 367], pxPerCm: 60 },
+    // the elastic straps go round the back of the head; the photo shows them looping out like handles.
+    // Cut everything outside the lower half of the teal rim.
+    hide: [[[0,740],[125,740],[122,760],[120,780],[119,800],[120,820],[124,840],[130,860],[138,880],
+            [148,900],[158,920],[170,940],[184,960],[199,980],[216,1000],[235,1020],[255,1040],[278,1060],
+            [303,1080],[332,1100],[366,1120],[404,1140],[452,1160],[526,1180],[580,1194],[637,1180],
+            [706,1160],[751,1140],[787,1120],[819,1100],[847,1080],[872,1060],[894,1040],[915,1020],
+            [933,1000],[950,980],[966,960],[979,940],[990,920],[1000,900],[1007,880],[1012,860],[1014,840],
+            [1013,820],[1011,800],[1007,780],[1002,760],[1086,760],[1086,1448],[0,1448]]] },
   { name: "purest", line: "Air, as it used to be.",    price: "$9999.99",
-    tier: 3, src: null, placeholder: "sovereign", fit: { top: 0.04, bottom: 0.18, width: 1.02 } },
+    tier: 3, src: "masks/purest.png", placeholder: "sovereign",
+    fit: { anchor: [636, 468], pxPerCm: 52, roll: 2.5, yaw: 7 } },
 ];
-// fit.top    — raise the top edge above the nose bridge (fraction of nose-to-chin height)
-// fit.bottom — extend below the chin (same units)
-// fit.width  — scale width (1 = cheek to cheek)
+// fit — see "SWAPPING IN REAL MASKS" at the top of this file
 
 const AUTO_CYCLE_SECONDS = 6;   // switch mask automatically while someone is standing there; 0 = off
 const RESET_AFTER_SECONDS = 3;  // no face for this long -> back to the first mask for the next visitor
 const SMOOTHING = 0.5;          // 0..1, lower = steadier but laggier
-const MESH_COLS = 20, MESH_ROWS = 8; // how finely the mask bends around the face
+const MESH_CELL_CM = 1.2;       // how finely the mask bends around the face (smaller = smoother, slower)
 // =========================================================
 
 const params = new URLSearchParams(location.search);
@@ -112,7 +132,27 @@ const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm
 const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 // MediaPipe face mesh indices
-const LM = { noseTip: 1, bridge: 197, chin: 152, cheekA: 234, cheekB: 454 };
+const LM = { cheekA: 234, cheekB: 454 };
+
+// MediaPipe's canonical face (cm; x mirrored so +x is screen-right in the mirror view, y up, z towards
+// the camera). Only points that don't move with expressions: forehead, nose bridge, eye corners and the
+// upper face outline. The jaw, mouth, cheeks and brows are left out so the mask stays put when people talk.
+const CANON = {
+  10:[0,8.26,4.48], 151:[0,6.55,5.03], 9:[0,4.89,5.39], 8:[0,4.02,5.28], 168:[0,3.27,5.24],
+  6:[0,2.47,5.79], 197:[0,1.73,6.32], 195:[0,1.06,6.77], 5:[0,0.37,7.24], 4:[0,-0.46,7.59],
+  1:[0,-1.13,7.48], 33:[4.45,2.66,3.17], 133:[1.86,2.59,3.76], 362:[-1.86,2.59,3.76],
+  263:[-4.45,2.66,3.17], 234:[7.66,0.67,-2.44], 454:[-7.66,0.67,-2.44], 127:[7.74,2.36,-2.01],
+  356:[-7.74,2.36,-2.01], 93:[7.54,-1.05,-2.43], 323:[-7.54,-1.05,-2.43], 162:[7.56,4.11,-0.99],
+  389:[-7.56,4.11,-0.99], 21:[7.09,5.43,0.10], 251:[-7.09,5.43,0.10], 54:[6.28,6.62,1.43],
+  284:[-6.28,6.62,1.43], 103:[5.13,7.49,2.66], 332:[-5.13,7.49,2.66], 67:[3.52,8.01,3.73],
+  297:[-3.52,8.01,3.73], 109:[1.89,8.24,4.27], 338:[-1.89,8.24,4.27],
+};
+const CANON_IDX = Object.keys(CANON).map(Number);
+const EYE_Y = 2.625;   // canonical height of the eye centres; fit.anchor sits in front of (0, EYE_Y)
+
+// The shell the mask is drawn on: an elliptical dome in front of the face (cm, canonical space).
+// Only matters when the head turns: it decides how parts of the mask shift and foreshorten.
+const DOME = { back: -2.5, front: 5.0, bulge: 4.5, bulgeY: -3.0, bulgeH: 6.0, halfWidth: 8.5 };
 
 const $ = id => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
@@ -120,7 +160,7 @@ const off = document.createElement("canvas"), offCtx = off.getContext("2d");
 const msg = $("msg");
 
 let current = 0, debug = false, landmarker = null;
-let smoothed = null, maskAlpha = 0;
+let smoothed = null, maskAlpha = 0, lastFace = null;
 let lastSwitch = performance.now(), lastFaceSeen = 0, lastVideoTime = -1, result = null;
 
 // ---------- placeholder art ----------
@@ -153,17 +193,41 @@ function placeholderSVG(kind) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">${body}</svg>`;
 }
 
+// Cut polygons (PNG px) out of a mask photo, with a soft edge where the browser can blur
+function eraseRegions(img, polys, feather = 14) {
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const cut = document.createElement("canvas"); cut.width = w; cut.height = h;
+  const cg = cut.getContext("2d");
+  if ("filter" in cg) cg.filter = `blur(${feather / 2}px)`;
+  cg.fillStyle = "#000";
+  for (const poly of polys) {
+    cg.beginPath();
+    poly.forEach(([x, y], i) => (i ? cg.lineTo(x, y) : cg.moveTo(x, y)));
+    cg.closePath(); cg.fill();
+  }
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  g.drawImage(img, 0, 0);
+  g.globalCompositeOperation = "destination-out";
+  g.drawImage(cut, 0, 0);
+  return c;
+}
+
 async function loadImages() {
   await Promise.all(MASKS.map(async m => {
     const img = new Image();
     img.src = m.src || "data:image/svg+xml;charset=utf-8," + encodeURIComponent(placeholderSVG(m.placeholder));
     await img.decode();
-    if (m.src) { m.tex = img; m.tw = img.naturalWidth; m.th = img.naturalHeight; return; }
-    // rasterise placeholder SVGs large so they stay sharp when stretched over the face
-    const c = document.createElement("canvas");
-    c.width = 1200; c.height = 900;
-    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-    m.tex = c; m.tw = c.width; m.th = c.height;
+    if (m.src) {
+      m.tex = m.hide ? eraseRegions(img, m.hide) : img; m.tw = img.naturalWidth; m.th = img.naturalHeight;
+    } else {
+      // rasterise placeholder SVGs large so they stay sharp when stretched over the face
+      const c = document.createElement("canvas");
+      c.width = 1200; c.height = 900;
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      m.tex = c; m.tw = c.width; m.th = c.height;
+    }
+    m.mesh = buildMaskMesh(m);
   }));
 }
 
@@ -237,69 +301,142 @@ const V = {
   sub: (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }),
   mul: (a, s) => ({ x: a.x * s, y: a.y * s, z: a.z * s }),
   dot: (a, b) => a.x * b.x + a.y * b.y + a.z * b.z,
-  cross: (a, b) => ({ x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }),
-  len: a => Math.hypot(a.x, a.y, a.z),
-  unit: a => { const l = Math.hypot(a.x, a.y, a.z) || 1; return { x: a.x / l, y: a.y / l, z: a.z / l }; },
 };
+const centroid = pts => V.mul(pts.reduce(V.add, { x: 0, y: 0, z: 0 }), 1 / pts.length);
 
-// Landmarks -> mirrored video-pixel space, keeping MediaPipe's depth (z, same scale as x; smaller = closer)
-function toVideoSpace(face, vw, vh) {
-  const out = {};
-  for (const [k, i] of Object.entries(LM))
-    out[k] = { x: (1 - face[i].x) * vw, y: face[i].y * vh, z: face[i].z * vw };
-  return out;
+// Landmark -> mirrored video-pixel space, keeping MediaPipe's depth (z, same scale as x; smaller = closer)
+const toVideo = (p, vw, vh) => ({ x: (1 - p.x) * vw, y: p.y * vh, z: p.z * vw });
+
+// Largest-eigenvalue eigenvector of a symmetric 4x4 matrix (cyclic Jacobi)
+function topEigenvector4(N) {
+  const A = N.map(r => r.slice()), E = [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]];
+  const rotate = (M, p, q, c, s, cols) => {
+    for (let k = 0; k < 4; k++) {
+      const a = cols ? M[k][p] : M[p][k], b = cols ? M[k][q] : M[q][k];
+      if (cols) { M[k][p] = c * a - s * b; M[k][q] = s * a + c * b; }
+      else      { M[p][k] = c * a - s * b; M[q][k] = s * a + c * b; }
+    }
+  };
+  for (let sweep = 0; sweep < 10; sweep++) {
+    let offDiag = 0;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 4; q++) offDiag += A[p][q] * A[p][q];
+    if (offDiag < 1e-20) break;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 4; q++) {
+      if (Math.abs(A[p][q]) < 1e-30) continue;
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      rotate(A, p, q, c, s, true); rotate(A, p, q, c, s, false); rotate(E, p, q, c, s, true);
+    }
+  }
+  let best = 0;
+  for (let i = 1; i < 4; i++) if (A[i][i] > A[best][best]) best = i;
+  return E.map(row => row[best]);
 }
 
-function smooth(pts) {
-  if (!smoothed) { smoothed = pts; return pts; }
-  const faceW = V.len(V.sub(pts.cheekA, pts.cheekB)) || 1;
-  const moved = Math.hypot(pts.noseTip.x - smoothed.noseTip.x, pts.noseTip.y - smoothed.noseTip.y) / faceW;
+const quatToMatrix = ([w, x, y, z]) => [
+  [w*w + x*x - y*y - z*z, 2 * (x*y - w*z),       2 * (x*z + w*y)],
+  [2 * (x*y + w*z),       w*w - x*x + y*y - z*z, 2 * (y*z - w*x)],
+  [2 * (x*z - w*y),       2 * (y*z + w*x),       w*w - x*x - y*y + z*z],
+];
+const rot = (R, p) => ({
+  x: R[0][0] * p.x + R[0][1] * p.y + R[0][2] * p.z,
+  y: R[1][0] * p.x + R[1][1] * p.y + R[1][2] * p.z,
+  z: R[2][0] * p.x + R[2][1] * p.y + R[2][2] * p.z,
+});
+
+// Rigid head pose: the scale s, rotation q and offset t that best map the canonical face onto the
+// tracked landmarks (Horn's closed-form absolute orientation). Canonical cm -> mirrored video px.
+const CANON_PTS = CANON_IDX.map(i => ({ x: CANON[i][0], y: CANON[i][1], z: CANON[i][2] }));
+const CANON_MEAN = centroid(CANON_PTS);
+const CANON_C = CANON_PTS.map(p => V.sub(p, CANON_MEAN));
+const CANON_SS = CANON_C.reduce((sum, a) => sum + V.dot(a, a), 0);
+
+function fitPose(face, vw, vh) {
+  const obs = CANON_IDX.map(i => toVideo(face[i], vw, vh));
+  const mean = centroid(obs);
+  const S = [[0,0,0],[0,0,0],[0,0,0]], keys = ["x", "y", "z"];
+  CANON_C.forEach((a, n) => {
+    const b = V.sub(obs[n], mean);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) S[i][j] += a[keys[i]] * b[keys[j]];
+  });
+  const [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = S;
+  const q = topEigenvector4([
+    [xx + yy + zz, yz - zy,       zx - xz,       xy - yx],
+    [yz - zy,      xx - yy - zz,  xy + yx,       zx + xz],
+    [zx - xz,      xy + yx,      -xx + yy - zz,  yz + zy],
+    [xy - yx,      zx + xz,       yz + zy,      -xx - yy + zz],
+  ]);
+  const R = quatToMatrix(q);
+  const s = CANON_C.reduce((sum, a, n) => sum + V.dot(V.sub(obs[n], mean), rot(R, a)), 0) / CANON_SS;
+  return { s, q, t: V.sub(mean, V.mul(rot(R, CANON_MEAN), s)) };
+}
+
+function smoothPose(p) {
+  if (!smoothed) { smoothed = p; return p; }
+  const prev = smoothed, faceW = 15 * p.s;   // ~face width in px
+  const moved = Math.hypot(p.t.x - prev.t.x, p.t.y - prev.t.y) / faceW;
   const a = Math.min(1, SMOOTHING + moved * 10);   // snap on real movement, damp jitter when still
-  for (const k in pts) smoothed[k] = V.add(smoothed[k], V.mul(V.sub(pts[k], smoothed[k]), a));
+  const sign = p.q.reduce((d, v, i) => d + v * prev.q[i], 0) < 0 ? -1 : 1;
+  const q = prev.q.map((v, i) => v + (sign * p.q[i] - v) * a);
+  const ql = Math.hypot(...q);
+  smoothed = {
+    s: prev.s + (p.s - prev.s) * a,
+    q: q.map(v => v / ql),
+    t: V.add(prev.t, V.mul(V.sub(p.t, prev.t), a)),
+  };
   return smoothed;
 }
 
-// Head orientation from 5 landmarks: an origin between the ears and right/down/forward axes
-function headPose(p) {
-  const O = V.mul(V.add(p.cheekA, p.cheekB), 0.5);
-  let right = V.unit(V.sub(p.cheekB, p.cheekA));
-  if (right.x < 0) right = V.mul(right, -1);                 // always points to screen-right
-  const f0 = V.sub(p.noseTip, O);                              // ears -> nose = facing direction
-  const fwd = V.unit(V.sub(f0, V.mul(right, V.dot(f0, right))));
-  let down = V.unit(V.cross(fwd, right));
-  if (V.dot(V.sub(p.chin, O), down) < 0) down = V.mul(down, -1);
-  const Rx = V.len(V.sub(p.cheekB, p.cheekA)) / 2;
-  const tBridge = V.dot(V.sub(p.bridge, O), down), tChin = V.dot(V.sub(p.chin, O), down);
-  const dNose = V.dot(V.sub(p.noseTip, O), fwd);
-  const dChin = Math.max(V.dot(V.sub(p.chin, O), fwd), Rx * 0.3);
-  return { O, right, down, fwd, Rx, tBridge, tChin, dNose, dChin };
+// ---------- mask mesh ----------
+// Depth of the mask shell at canonical (X, Y): highest over the mouth, falling away to the cheeks.
+function domeDepth(X, Y) {
+  const front = DOME.front + DOME.bulge * Math.exp(-(((Y - DOME.bulgeY) / DOME.bulgeH) ** 2));
+  return DOME.back + (front - DOME.back) * Math.sqrt(Math.max(0.04, 1 - (X / DOME.halfWidth) ** 2));
 }
 
-// The mask is a curved sheet wrapped around the lower face (half an elliptical cylinder).
-// Texture u follows sin(angle), so a front-on view shows the PNG exactly as drawn.
-function buildMesh(pose, fit, s, ox, oy) {
-  const { O, right, down, fwd, Rx, tBridge, tChin, dNose, dChin } = pose;
-  const H = tChin - tBridge;
-  const t0 = tBridge - fit.top * H, t1 = tChin + fit.bottom * H, rx = Rx * fit.width;
-  const pts = [];
-  for (let r = 0; r <= MESH_ROWS; r++) {
-    const v = r / MESH_ROWS, t = t0 + (t1 - t0) * v, rz = dNose + (dChin - dNose) * v;
-    for (let c = 0; c <= MESH_COLS; c++) {
-      const phi = -Math.PI / 2 + Math.PI * c / MESH_COLS, sn = Math.sin(phi), cs = Math.cos(phi);
-      const P = V.add(V.add(V.add(O, V.mul(down, t)), V.mul(right, rx * sn)), V.mul(fwd, rz * cs));
-      pts.push({ x: ox + P.x * s, y: oy + P.y * s, u: (sn + 1) / 2, v, phi, rz });
-    }
+// Which parts of the texture have any opaque pixels (to skip empty quads)
+function alphaProbe(m) {
+  const sc = 1 / 8, w = Math.ceil(m.tw * sc), h = Math.ceil(m.th * sc);
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d"); g.drawImage(m.tex, 0, 0, w, h);
+  let data;
+  try { data = g.getImageData(0, 0, w, h).data; }
+  catch (e) { console.warn("alpha probe unavailable, drawing every quad", e); return () => true; }
+  return (u0, v0, u1, v1) => {
+    const x0 = Math.max(0, Math.floor(u0 * w)), x1 = Math.min(w - 1, Math.ceil(u1 * w));
+    const y0 = Math.max(0, Math.floor(v0 * h)), y1 = Math.min(h - 1, Math.ceil(v1 * h));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (data[(y * w + x) * 4 + 3] > 8) return true;
+    return false;
+  };
+}
+
+// The mask as a grid over the shell, built once per mask. Each vertex has a canonical 3D position and the
+// texture coordinate the photo shows there; the photo's own roll and yaw are undone through fit.roll/yaw.
+function buildMaskMesh(m) {
+  const { anchor: [ax, ay], pxPerCm: k, roll = 0, yaw = 0 } = m.fit;
+  const cr = Math.cos(roll * Math.PI / 180), sr = Math.sin(roll * Math.PI / 180);
+  const cy = Math.cos(yaw * Math.PI / 180), sy = Math.sin(yaw * Math.PI / 180);
+  const z0 = domeDepth(0, EYE_Y);
+  const margin = 2;   // cm, covers the shift from roll/yaw
+  const x0 = -ax / k - margin, x1 = (m.tw - ax) / k + margin;
+  const yTop = EYE_Y + ay / k + margin, yBot = EYE_Y - (m.th - ay) / k - margin;
+  const cols = Math.ceil((x1 - x0) / MESH_CELL_CM), rows = Math.ceil((yTop - yBot) / MESH_CELL_CM);
+
+  const verts = [];
+  for (let r = 0; r <= rows; r++) for (let c = 0; c <= cols; c++) {
+    const X = x0 + (x1 - x0) * c / cols, Y = yTop - (yTop - yBot) * r / rows, Z = domeDepth(X, Y);
+    const dx = X * cy + (Z - z0) * sy, dy = EYE_Y - Y;
+    verts.push({ P: { x: X, y: Y, z: Z },
+                 u: (ax + k * (cr * dx - sr * dy)) / m.tw, v: (ay + k * (sr * dx + cr * dy)) / m.th });
   }
-  const quads = [];
-  for (let r = 0; r < MESH_ROWS; r++) for (let c = 0; c < MESH_COLS; c++) {
-    const i = r * (MESH_COLS + 1) + c;
-    const a = pts[i], b = pts[i + 1], d = pts[i + MESH_COLS + 1], e = pts[i + MESH_COLS + 2];
-    // surface normal at the quad centre; skip quads facing away from the camera (far side when turned)
-    const phi = (a.phi + b.phi) / 2, rz = (a.rz + d.rz) / 2;
-    const n = V.add(V.mul(right, Math.sin(phi) / rx), V.mul(fwd, Math.cos(phi) / rz));
-    if (n.z < 0) quads.push([a, b, e, d]);
+  const hasInk = alphaProbe(m), quads = [];
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const i = r * (cols + 1) + c, q = [i, i + 1, i + cols + 2, i + cols + 1];   // TL, TR, BR, BL
+    const us = q.map(j => verts[j].u), vs = q.map(j => verts[j].v);
+    if (hasInk(Math.min(...us), Math.min(...vs), Math.max(...us), Math.max(...vs))) quads.push(q);
   }
-  return { pts, quads };
+  return { verts, quads };
 }
 
 // Draw one textured triangle (affine map from texture triangle to screen triangle)
@@ -323,48 +460,146 @@ function drawTri(g, tex, tw, th, p0, p1, p2, grow) {
 }
 
 // ---------- drawing ----------
-let lastMesh = null;
-function drawMask(p, m, alpha, rect) {
-  const s = rect.dw / video.videoWidth;
-  const mesh = buildMesh(headPose(p), m.fit, s, rect.ox, rect.oy);
-  lastMesh = mesh;
+// canonical cm -> canvas px (x, y) plus video-space depth (z, smaller = closer)
+function projector(pose, rect) {
+  const R = quatToMatrix(pose.q), cs = rect.dw / video.videoWidth;
+  return P => {
+    const v = V.add(V.mul(rot(R, P), pose.s), pose.t);
+    return { x: rect.ox + v.x * cs, y: rect.oy + v.y * cs, z: v.z };
+  };
+}
+
+let lastQuads = [];
+function drawMask(pose, m, alpha, rect) {
+  const project = projector(pose, rect);
+  const pts = m.mesh.verts.map(v => ({ ...project(v.P), u: v.u, v: v.v }));
+  // keep quads facing the camera (same winding as front-on), draw far ones first
+  lastQuads = m.mesh.quads
+    .map(q => q.map(i => pts[i]))
+    .filter(([a, b, , d]) => (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) > 0)
+    .map(q => ({ q, z: q[0].z + q[1].z + q[2].z + q[3].z }))
+    .sort((A, B) => B.z - A.z)
+    .map(({ q }) => q);
+
+  const layer = GL && !GL.lost ? renderGL(GL, m, lastQuads) : render2D(m, lastQuads);
+
+  const locked = isLocked(m), faceW = 15 * pose.s * rect.dw / video.videoWidth;
+  ctx.save();
+  ctx.globalAlpha = alpha * (locked ? 0.5 : 1);
+  if (locked) ctx.filter = "grayscale(1)";
+  ctx.shadowColor = `rgba(0,0,0,${0.35 * (m.shadow ?? 1)})`;
+  ctx.shadowBlur = faceW * 0.05;
+  ctx.shadowOffsetY = faceW * 0.02;
+  ctx.drawImage(layer, 0, 0);
+  ctx.restore();
+}
+
+// Fallback renderer: one clipped drawImage per triangle. Triangles overlap slightly to hide seams,
+// which can leave faint lines on see-through masks, hence WebGL first.
+function render2D(m, quads) {
   if (off.width !== canvas.width || off.height !== canvas.height) { off.width = canvas.width; off.height = canvas.height; }
   offCtx.setTransform(1, 0, 0, 1, 0, 0);
   offCtx.clearRect(0, 0, off.width, off.height);
   const grow = 0.8 * Math.min(devicePixelRatio || 1, 2);
-  for (const [a, b, e, d] of mesh.quads) {
+  for (const [a, b, e, d] of quads) {
     drawTri(offCtx, m.tex, m.tw, m.th, a, b, e, grow);
     drawTri(offCtx, m.tex, m.tw, m.th, a, e, d, grow);
   }
-
-  const locked = isLocked(m), faceW = p ? V.len(V.sub(p.cheekA, p.cheekB)) * s : 100;
-  ctx.save();
-  ctx.globalAlpha = alpha * (locked ? 0.5 : 1);
-  if (locked) ctx.filter = "grayscale(1)";
-  ctx.shadowColor = "rgba(0,0,0,.35)";
-  ctx.shadowBlur = faceW * 0.05;
-  ctx.shadowOffsetY = faceW * 0.02;
-  ctx.drawImage(off, 0, 0);
-  ctx.restore();
+  return off;
 }
 
-function drawDebug(p, rect) {
-  const s = rect.dw / video.videoWidth;
-  ctx.save();
-  if (lastMesh) {
-    ctx.strokeStyle = "rgba(0,255,156,.5)"; ctx.lineWidth = 1;
-    for (const q of lastMesh.quads) {
-      ctx.beginPath(); ctx.moveTo(q[0].x, q[0].y);
-      for (const v of q.slice(1)) ctx.lineTo(v.x, v.y);
-      ctx.closePath(); ctx.stroke();
-    }
+// ---------- WebGL renderer: the whole mesh in one draw, seamless, so clear plastic stays clean ----------
+const GL = (() => {
+  try { return initGL(); } catch (e) { console.warn("WebGL unavailable, using 2D canvas", e); return null; }
+})();
+
+function initGL() {
+  const c = document.createElement("canvas");
+  const gl = c.getContext("webgl", { premultipliedAlpha: true, antialias: false });
+  if (!gl) return null;
+  const shader = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, `
+    attribute vec4 a; uniform vec2 size; varying vec2 uv;
+    void main() { uv = a.zw; gl_Position = vec4(a.x / size.x * 2.0 - 1.0, 1.0 - a.y / size.y * 2.0, 0.0, 1.0); }`));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `
+    precision mediump float; uniform sampler2D tex; varying vec2 uv;
+    void main() {
+      if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) discard;
+      gl_FragColor = texture2D(tex, uv);
+    }`));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  const loc = gl.getAttribLocation(prog, "a");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // premultiplied alpha throughout
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  const state = { c, gl, size: gl.getUniformLocation(prog, "size"), textures: new Map(), lost: false };
+  c.addEventListener("webglcontextlost", () => { state.lost = true; console.warn("WebGL context lost, using 2D canvas"); });
+  return state;
+}
+
+// Mask texture, resampled to power-of-two sizes so it can be mipmapped (stays crisp when drawn small)
+function glTexture(G, m) {
+  if (G.textures.has(m)) return G.textures.get(m);
+  const { gl } = G, pot = n => Math.min(2048, 2 ** Math.ceil(Math.log2(n)));
+  const c = document.createElement("canvas");
+  c.width = pot(m.tw); c.height = pot(m.th);
+  c.getContext("2d").drawImage(m.tex, 0, 0, c.width, c.height);
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  G.textures.set(m, t);
+  return t;
+}
+
+function renderGL(G, m, quads) {
+  const { gl, c } = G;
+  if (c.width !== canvas.width || c.height !== canvas.height) { c.width = canvas.width; c.height = canvas.height; }
+  gl.viewport(0, 0, c.width, c.height);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const data = new Float32Array(quads.length * 24);
+  let n = 0;
+  for (const [a, b, e, d] of quads) for (const p of [a, b, e, a, e, d]) {
+    data[n++] = p.x; data[n++] = p.y; data[n++] = p.u; data[n++] = p.v;
   }
-  ctx.font = `${14 * (devicePixelRatio || 1)}px monospace`;
-  ctx.fillStyle = "#00ff9c";
-  for (const [k, q] of Object.entries(p)) {
-    const x = rect.ox + q.x * s, y = rect.oy + q.y * s;
-    ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillText(k, x + 8, y - 8);
+  gl.bindTexture(gl.TEXTURE_2D, glTexture(G, m));
+  gl.uniform2f(G.size, c.width, c.height);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.TRIANGLES, 0, quads.length * 6);
+  return c;
+}
+
+// Mesh, tracked rigid landmarks (green) and where the fitted average face puts them (magenta)
+function drawDebug(pose, face, rect) {
+  const project = projector(pose, rect), cs = rect.dw / video.videoWidth, dot = 3 * (devicePixelRatio || 1);
+  ctx.save();
+  ctx.strokeStyle = "rgba(0,255,156,.35)"; ctx.lineWidth = 1;
+  for (const q of lastQuads) {
+    ctx.beginPath(); ctx.moveTo(q[0].x, q[0].y);
+    for (const v of q.slice(1)) ctx.lineTo(v.x, v.y);
+    ctx.closePath(); ctx.stroke();
+  }
+  for (const i of CANON_IDX) {
+    const P = CANON[i], f = project({ x: P[0], y: P[1], z: P[2] });
+    ctx.fillStyle = "#ff3df0"; ctx.beginPath(); ctx.arc(f.x, f.y, dot, 0, Math.PI * 2); ctx.fill();
+    if (!face) continue;
+    const o = toVideo(face[i], video.videoWidth, video.videoHeight);
+    ctx.fillStyle = "#00ff9c"; ctx.beginPath(); ctx.arc(rect.ox + o.x * cs, rect.oy + o.y * cs, dot, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
 }
@@ -386,9 +621,10 @@ function frame(now) {
   ctx.restore();
 
   const face = result?.faceLandmarks?.length ? pickFace(result.faceLandmarks) : null;
+  lastFace = face || lastFace;
   if (face) {
     lastFaceSeen = now;
-    smooth(toVideoSpace(face, video.videoWidth, video.videoHeight));
+    smoothPose(fitPose(face, video.videoWidth, video.videoHeight));
     maskAlpha = Math.min(1, maskAlpha + 0.12);
     showMsg("");
     if (AUTO_CYCLE_SECONDS && now - lastSwitch > AUTO_CYCLE_SECONDS * 1000) setMask(current + 1);
@@ -396,7 +632,7 @@ function frame(now) {
     maskAlpha = Math.max(0, maskAlpha - 0.08);
     if (now - lastFaceSeen > 600) showMsg("Step into the frame. aera will fit you.");
     if (now - lastFaceSeen > RESET_AFTER_SECONDS * 1000) {
-      smoothed = null;
+      smoothed = null; lastFace = null;
       if (current !== 0) setMask(0);
       lastSwitch = now;
     }
@@ -404,7 +640,7 @@ function frame(now) {
 
   if (smoothed && maskAlpha > 0) {
     drawMask(smoothed, MASKS[current], maskAlpha, rect);
-    if (debug) drawDebug(smoothed, rect);
+    if (debug) drawDebug(smoothed, lastFace, rect);
   }
 }
 
